@@ -135,7 +135,11 @@ export class Repository {
       );
     }
 
-    if (locationTypes.length > 0) {
+    const includeLocations =
+      locationTypes.length > 0 &&
+      (searchLower.length >= 2 || featureTypes.length === 0);
+
+    if (includeLocations) {
       queries.push(
         this.searchLocations(searchLower, tsquery, locationTypes, limit)
       );
@@ -302,7 +306,7 @@ export class Repository {
          l.country,
          l.region,
          (
-           CASE WHEN l.type = 'peak' THEN 300 ELSE 200 END
+           CASE WHEN l.type = 'peak' THEN 208 ELSE 200 END
            + (
              CASE
                WHEN l.name_lower = q.needle

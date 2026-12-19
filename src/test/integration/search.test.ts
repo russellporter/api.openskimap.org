@@ -381,6 +381,20 @@ describe('GET /search', () => {
       },
       {
         type: 'Feature',
+        geometry: { type: 'Point', coordinates: [15.1, 48.2] },
+        properties: {
+          id: 'test_loc_peak_munich_hill',
+          type: 'peak',
+          name: 'Münichreitherstein',
+          elevation: 861,
+          country: 'Austria',
+          countryCode: 'AT',
+          region: 'Lower Austria',
+          regionCode: 'AT-3',
+        },
+      },
+      {
+        type: 'Feature',
         geometry: { type: 'Point', coordinates: [11.028, 47.475] },
         properties: {
           id: 'test_loc_village_grainau',
@@ -424,18 +438,23 @@ describe('GET /search', () => {
       expect(localityLiftIdx).toBeGreaterThan(townIdx)
     })
 
-    it('matches localized alternate names such as Munich -> München', async () => {
+    it('matches localized alternate names such as Munich -> München above prefix-only peaks', async () => {
       const response = await request(app)
         .get('/search?query=Munich')
         .expect(200)
 
-      expect(response.body.length).toBeGreaterThan(0)
+      expect(response.body.length).toBeGreaterThanOrEqual(2)
       expect(response.body[0].properties).toMatchObject({
         id: 'test_loc_city_munich',
         type: 'city',
         name: 'München',
         country: 'Germany',
         region: 'Bavaria',
+      })
+      expect(response.body[1].properties).toMatchObject({
+        id: 'test_loc_peak_munich_hill',
+        type: 'peak',
+        name: 'Münichreitherstein',
       })
     })
 
