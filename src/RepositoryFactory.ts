@@ -136,6 +136,39 @@ export default async function getRepository(databaseName?: string): Promise<Repo
   // Migration: backfill bounding boxes for rows imported before the columns existed
   await backfillBounds(pool);
 
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS locations (
+      id VARCHAR(255) PRIMARY KEY,
+      type VARCHAR(20) NOT NULL CHECK (type IN ('peak', 'city', 'town', 'village')),
+      name TEXT NOT NULL,
+      name_lower TEXT NOT NULL,
+      alt_names_lower TEXT[] NOT NULL DEFAULT '{}',
+      searchable_text_ts tsvector NOT NULL,
+      lon DOUBLE PRECISION NOT NULL,
+      lat DOUBLE PRECISION NOT NULL,
+      elevation DOUBLE PRECISION,
+      prominence DOUBLE PRECISION,
+      population INTEGER,
+      country TEXT,
+      country_code VARCHAR(10),
+      region TEXT,
+      region_code VARCHAR(20),
+      rank REAL NOT NULL DEFAULT 0,
+      import_id UUID NOT NULL
+    )
+  `);
+
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS idx_locations_searchable_text_ts
+    ON locations USING GIN(searchable_text_ts)
+  `);
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS idx_locations_type ON locations(type)
+  `);
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS idx_locations_import_id ON locations(import_id)
+  `);
+
   return new Repository(pool);
 }
 

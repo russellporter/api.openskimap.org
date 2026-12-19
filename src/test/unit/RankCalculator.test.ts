@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import type * as GeoJSON from 'geojson'
 
-import { calculateTotalRunLength, normalizeToRank, calculateRank } from '../../RankCalculator.ts'
+import {
+  calculateLocationRank,
+  calculateRank,
+  calculateTotalRunLength,
+  normalizeToRank,
+} from '../../RankCalculator.ts'
 
 describe('RankCalculator', () => {
   describe('calculateTotalRunLength', () => {
@@ -179,6 +184,53 @@ describe('RankCalculator', () => {
       }
       expect(calculateRank(feature)).toBeGreaterThan(0)
       expect(calculateRank(feature)).toBeLessThanOrEqual(5)
+    })
+  })
+
+  describe('calculateLocationRank', () => {
+    it('ranks prominent, notable high peaks above minor peaks', () => {
+      const zugspitze = calculateLocationRank({
+        id: 'p1',
+        type: 'peak',
+        name: 'Zugspitze',
+        elevation: 2962,
+        prominence: 1746,
+        hasWikidata: true,
+      })
+      const minorHill = calculateLocationRank({
+        id: 'p2',
+        type: 'peak',
+        name: 'Small Hill',
+        elevation: 600,
+      })
+      expect(zugspitze).toBeGreaterThan(minorHill)
+      expect(zugspitze).toBeLessThanOrEqual(5)
+    })
+
+    it('ranks cities above towns and towns above villages', () => {
+      const city = calculateLocationRank({
+        id: 'c1',
+        type: 'city',
+        name: 'Munich',
+        population: 1500000,
+        hasWikidata: true,
+      })
+      const town = calculateLocationRank({
+        id: 't1',
+        type: 'town',
+        name: 'Garmisch-Partenkirchen',
+        population: 27482,
+        hasWikidata: true,
+      })
+      const village = calculateLocationRank({
+        id: 'v1',
+        type: 'village',
+        name: 'Grainau',
+        population: 3500,
+      })
+      expect(city).toBeGreaterThan(town)
+      expect(town).toBeGreaterThan(village)
+      expect(city).toBeLessThanOrEqual(5)
     })
   })
 })

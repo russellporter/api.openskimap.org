@@ -4,7 +4,7 @@ import * as path from "node:path"
 import * as config from "./Config.ts"
 import { boundsAreaSqKm } from "./geometry.ts"
 import type { Repository } from "./Repository.ts"
-import type { Feature } from "./types.ts"
+import type { SearchResultFeature, SearchType } from "./types.ts"
 
 const entityTypeToSourceType: Record<string, string> = {
   openskimap: "openskimap",
@@ -19,6 +19,28 @@ const featureTypes = ["run", "lift", "skiArea", "spot"] as const
 const featureTypeLookup = new Map<string, string>(
   featureTypes.map((type) => [type.toLowerCase(), type])
 )
+
+// Canonical searchable type values, plus "place" as an alias for city/town/village.
+const searchTypeExpansion = new Map<string, SearchType[]>([
+  ["skiarea", ["skiArea"]],
+  ["lift", ["lift"]],
+  ["run", ["run"]],
+  ["peak", ["peak"]],
+  ["city", ["city"]],
+  ["town", ["town"]],
+  ["village", ["village"]],
+  ["place", ["city", "town", "village"]],
+])
+const validSearchTypeNames = [
+  "skiArea",
+  "lift",
+  "run",
+  "peak",
+  "city",
+  "town",
+  "village",
+  "place",
+] as const
 
 export function createApp(repository: Repository) {
   const app = express()
@@ -77,13 +99,19 @@ export function createApp(repository: Repository) {
         return
       }
 
+      const types = parseSearchTypes(req.query.types)
+      if (!types.ok) {
+        res.status(400).json({ error: types.error })
+        return
+      }
+
       text = text.trim()
       if (text.length === 0) {
         res.send([])
         return
       }
 
-      const results: Feature[] = await repository.search(text, 10)
+      const results: SearchResultFeature[] = await repository.search(text, 10, types.value)
 
       res.send(results)
     }
@@ -240,4 +268,38 @@ function parseTypes(raw: unknown): ParseResult<string[] | undefined> {
   }
 
   return { ok: true, value: resolved }
+}
+
+function parseSearchTypes(raw: unknown): ParseResult<SearchType[] | undefined> {
+  if (raw === undefined) {
+    return { ok: true, value: undefined }
+  }
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    return { ok: false, error: "types must be a comma-separated list of search types" }
+  }
+
+  const requested = raw
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0)
+
+  if (requested.length === 0) {
+    return { ok: false, error: "types must contain at least one search type" }
+  }
+
+  const resolved = new Set<SearchType>()
+  for (const type of requested) {
+    const expanded = searchTypeExpansion.get(type.toLowerCase())
+    if (!expanded) {
+      return {
+        ok: false,
+        error: `Unknown search type: ${type} (expected one of ${validSearchTypeNames.join(", ")})`,
+      }
+    }
+    for (const item of expanded) {
+      resolved.add(item)
+    }
+  }
+
+  return { ok: true, value: [...resolved] }
 }

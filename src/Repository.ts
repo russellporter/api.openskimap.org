@@ -2,8 +2,25 @@ import type { SkiAreaSummaryFeature } from "openskidata-format";
 import { Pool } from "pg";
 
 import { computeBounds } from "./geometry.ts";
-import { calculateRank } from "./RankCalculator.ts";
-import type { Feature } from "./types.ts";
+import { calculateLocationRank, calculateRank } from "./RankCalculator.ts";
+import type {
+  Feature,
+  LocationFeature,
+  LocationType,
+  SearchFeatureType,
+  SearchResultFeature,
+  SearchType,
+} from "./types.ts";
+
+const ALL_SEARCH_FEATURE_TYPES: SearchFeatureType[] = ["skiArea", "lift", "run"];
+const ALL_LOCATION_TYPES: LocationType[] = ["peak", "city", "town", "village"];
+const FEATURE_TYPE_SET = new Set<string>(ALL_SEARCH_FEATURE_TYPES);
+const LOCATION_TYPE_SET = new Set<string>(ALL_LOCATION_TYPES);
+
+interface ScoredResult {
+  score: number;
+  feature: SearchResultFeature;
+}
 
 export class Repository {
   private pool: Pool;
@@ -85,7 +102,11 @@ export class Repository {
     return result.rows.map(rowToFeature);
   };
 
-  search = async (text: string, limit: number): Promise<Feature[]> => {
+  search = async (
+    text: string,
+    limit: number,
+    types?: SearchType[]
+  ): Promise<SearchResultFeature[]> => {
     const searchLower = text.toLowerCase();
 
     // Prepare tsquery with prefix matching for all tokens
@@ -97,55 +118,93 @@ export class Repository {
     // need at least 3 characters to be effective
     const useTrigramFallback = searchLower.length >= 3;
 
-    const result = useTrigramFallback
-      ? await this.searchWithFallback(searchLower, tsquery, limit)
-      : await this.searchTsvectorOnly(searchLower, tsquery, limit);
+    const featureTypes: SearchFeatureType[] = types
+      ? (types.filter(t => FEATURE_TYPE_SET.has(t)) as SearchFeatureType[])
+      : ALL_SEARCH_FEATURE_TYPES;
+    const locationTypes: LocationType[] = types
+      ? (types.filter(t => LOCATION_TYPE_SET.has(t)) as LocationType[])
+      : ALL_LOCATION_TYPES;
 
-    return result.rows.map(rowToFeature);
+    const queries: Promise<ScoredResult[]>[] = [];
+
+    if (featureTypes.length > 0) {
+      queries.push(
+        useTrigramFallback
+          ? this.searchFeaturesWithFallback(searchLower, tsquery, featureTypes, limit)
+          : this.searchFeaturesTsvectorOnly(searchLower, tsquery, featureTypes, limit)
+      );
+    }
+
+    if (locationTypes.length > 0) {
+      queries.push(
+        this.searchLocations(searchLower, tsquery, locationTypes, limit)
+      );
+    }
+
+    const groups = await Promise.all(queries);
+    const merged = groups.flat();
+    merged.sort((a, b) => b.score - a.score);
+    return merged.slice(0, limit).map(item => item.feature);
   };
 
-  private searchTsvectorOnly = async (
+  private searchFeaturesTsvectorOnly = async (
     searchLower: string,
     tsquery: string,
+    featureTypes: SearchFeatureType[],
     limit: number
-  ) => {
-    return this.pool.query(
-      `SELECT id, type, geometry, properties FROM (
+  ): Promise<ScoredResult[]> => {
+    const result = await this.pool.query(
+      `SELECT id, type, geometry, properties, score FROM (
          SELECT
            id,
            type,
            geometry,
            properties,
-           rank,
            CASE
-             WHEN unaccent(LOWER(properties->>'name')) = unaccent($1) THEN 3
-             WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($1) || '%' THEN 2
-             WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($1) || '%' THEN 1
+             WHEN type = 'skiArea' AND name_score > 0 THEN 500 + name_score * 10 + rank
+             WHEN type IN ('lift', 'run') AND name_score > 0 THEN 400 + name_score * 10 + (CASE WHEN type = 'lift' THEN 1 ELSE 0 END) + rank
+             WHEN type = 'skiArea' THEN 120 + rank
+             WHEN type = 'lift' THEN 110 + rank
+             WHEN type = 'run' THEN 100 + rank
              ELSE 0
-           END AS name_score,
-           CASE
-             WHEN type = 'skiArea' THEN 3
-             WHEN type = 'lift' THEN 2
-             WHEN type = 'run' THEN 1
-             ELSE 0
-           END AS type_score
-         FROM features
-         WHERE searchable_text_ts @@ to_tsquery('simple', unaccent($2))
-           AND type != 'spot'
-       ) AS results
-       ORDER BY (type_score * 10 + name_score + 20 + rank) DESC
-       LIMIT $3`,
-      [searchLower, tsquery, limit]
+           END AS score
+         FROM (
+           SELECT
+             id,
+             type,
+             geometry,
+             properties,
+             rank,
+             CASE
+               WHEN unaccent(LOWER(properties->>'name')) = unaccent($1) THEN 3
+               WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($1) || '%' THEN 2
+               WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($1) || '%' THEN 1
+               ELSE 0
+             END AS name_score
+           FROM features
+           WHERE searchable_text_ts @@ to_tsquery('simple', unaccent($2))
+             AND type = ANY($3)
+         ) AS matched
+       ) AS scored
+       ORDER BY score DESC
+       LIMIT $4`,
+      [searchLower, tsquery, featureTypes, limit]
     );
+
+    return result.rows.map(row => ({
+      score: Number(row.score),
+      feature: rowToFeature(row),
+    }));
   };
 
-  private searchWithFallback = async (
+  private searchFeaturesWithFallback = async (
     searchLower: string,
     tsquery: string,
+    featureTypes: SearchFeatureType[],
     limit: number
-  ) => {
-    return this.pool.query(
-      `WITH primary_results AS (
+  ): Promise<ScoredResult[]> => {
+    const result = await this.pool.query(
+      `WITH primary_matched AS (
          -- Primary: tsvector prefix search (word boundaries)
          SELECT
            id,
@@ -158,17 +217,26 @@ export class Repository {
              WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($1) || '%' THEN 2
              WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($1) || '%' THEN 1
              ELSE 0
-           END AS name_score,
-           CASE
-           WHEN type = 'skiArea' THEN 3
-             WHEN type = 'lift' THEN 2
-             WHEN type = 'run' THEN 1
-             ELSE 0
-           END AS type_score,
-           20 AS boundary_bonus
+           END AS name_score
          FROM features
          WHERE searchable_text_ts @@ to_tsquery('simple', unaccent($2))
-           AND type != 'spot'
+           AND type = ANY($3)
+       ),
+       primary_results AS (
+         SELECT
+           id,
+           type,
+           geometry,
+           properties,
+           CASE
+             WHEN type = 'skiArea' AND name_score > 0 THEN 500 + name_score * 10 + rank
+             WHEN type IN ('lift', 'run') AND name_score > 0 THEN 400 + name_score * 10 + (CASE WHEN type = 'lift' THEN 1 ELSE 0 END) + rank
+             WHEN type = 'skiArea' THEN 120 + rank
+             WHEN type = 'lift' THEN 110 + rank
+             WHEN type = 'run' THEN 100 + rank
+             ELSE 0
+           END AS score
+         FROM primary_matched
        ),
        fallback_results AS (
          -- Fallback: ILIKE search (substring matching anywhere)
@@ -177,42 +245,236 @@ export class Repository {
            type,
            geometry,
            properties,
-           rank,
-           CASE
-             WHEN unaccent(LOWER(properties->>'name')) = unaccent($1) THEN 3
-             WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($1) || '%' THEN 2
-             WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($1) || '%' THEN 1
-             ELSE 0
-           END AS name_score,
-           CASE
-           WHEN type = 'skiArea' THEN 3
-             WHEN type = 'lift' THEN 2
-             WHEN type = 'run' THEN 1
-             ELSE 0
-           END AS type_score,
-           0 AS boundary_bonus
+           50
+             + (CASE
+                 WHEN type = 'skiArea' THEN 3
+                 WHEN type = 'lift' THEN 2
+                 WHEN type = 'run' THEN 1
+                 ELSE 0
+               END) * 10
+             + (CASE
+                 WHEN unaccent(LOWER(properties->>'name')) = unaccent($1) THEN 3
+                 WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($1) || '%' THEN 2
+                 WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($1) || '%' THEN 1
+                 ELSE 0
+               END)
+             + rank AS score
          FROM features
          WHERE searchable_text ILIKE '%' || unaccent($1) || '%'
-           AND type != 'spot'
-           AND NOT EXISTS (SELECT 1 FROM primary_results p WHERE p.id = features.id)
+           AND type = ANY($3)
+           AND NOT EXISTS (SELECT 1 FROM primary_matched p WHERE p.id = features.id)
        ),
        combined_results AS (
          SELECT * FROM primary_results
          UNION ALL
          SELECT * FROM fallback_results
        )
-       SELECT id, type, geometry, properties
+       SELECT id, type, geometry, properties, score
        FROM combined_results
-       ORDER BY (type_score * 10 + name_score + boundary_bonus + rank) DESC
-       LIMIT $3`,
-      [searchLower, tsquery, limit]
+       ORDER BY score DESC
+       LIMIT $4`,
+      [searchLower, tsquery, featureTypes, limit]
     );
+
+    return result.rows.map(row => ({
+      score: Number(row.score),
+      feature: rowToFeature(row),
+    }));
+  };
+
+  private searchLocations = async (
+    searchLower: string,
+    tsquery: string,
+    locationTypes: LocationType[],
+    limit: number
+  ): Promise<ScoredResult[]> => {
+    const result = await this.pool.query(
+      `WITH q AS (
+         SELECT unaccent($1) AS needle, to_tsquery('simple', unaccent($2)) AS tsq
+       )
+       SELECT
+         l.id,
+         l.type,
+         l.name,
+         l.lon,
+         l.lat,
+         l.elevation,
+         l.country,
+         l.region,
+         (
+           CASE WHEN l.type = 'peak' THEN 300 ELSE 200 END
+           + (
+             CASE
+               WHEN l.name_lower = q.needle
+                 OR q.needle = ANY(l.alt_names_lower)
+                 THEN 3
+               WHEN l.name_lower LIKE q.needle || '%'
+                 OR EXISTS (SELECT 1 FROM unnest(l.alt_names_lower) AS a WHERE a LIKE q.needle || '%')
+                 THEN 2
+               ELSE 1
+             END
+           ) * 10
+           + l.rank
+         ) AS score
+       FROM locations l, q
+       WHERE l.searchable_text_ts @@ q.tsq
+         AND l.type = ANY($3)
+       ORDER BY score DESC
+       LIMIT $4`,
+      [searchLower, tsquery, locationTypes, limit]
+    );
+
+    return result.rows.map(row => ({
+      score: Number(row.score),
+      feature: rowToLocationFeature(row),
+    }));
   };
 
   removeExceptImport = async (importID: string): Promise<void> => {
     await this.pool.query(
       "DELETE FROM features WHERE import_id != $1",
       [importID]
+    );
+  };
+
+  removeLocationsExceptImport = async (importID: string): Promise<void> => {
+    await this.pool.query(
+      "DELETE FROM locations WHERE import_id != $1",
+      [importID]
+    );
+  };
+
+  upsertLocationsBatch = async (
+    locations: LocationFeature[],
+    importID: string
+  ): Promise<void> => {
+    if (locations.length === 0) {
+      return;
+    }
+
+    const ids: string[] = [];
+    const types: string[] = [];
+    const names: string[] = [];
+    const altNamesJson: string[] = [];
+    const searchableTexts: string[] = [];
+    const lons: number[] = [];
+    const lats: number[] = [];
+    const elevations: (number | null)[] = [];
+    const prominences: (number | null)[] = [];
+    const populations: (number | null)[] = [];
+    const countries: (string | null)[] = [];
+    const countryCodes: (string | null)[] = [];
+    const regions: (string | null)[] = [];
+    const regionCodes: (string | null)[] = [];
+    const ranks: number[] = [];
+
+    for (const loc of locations) {
+      const p = loc.properties;
+      const alts = p.altNames ?? [];
+      ids.push(p.id);
+      types.push(p.type);
+      names.push(p.name);
+      altNamesJson.push(JSON.stringify(alts));
+      searchableTexts.push([p.name, ...alts].join(" "));
+      lons.push(loc.geometry.coordinates[0]);
+      lats.push(loc.geometry.coordinates[1]);
+      elevations.push(p.elevation ?? null);
+      prominences.push(p.prominence ?? null);
+      populations.push(p.population ?? null);
+      countries.push(p.country ?? null);
+      countryCodes.push(p.countryCode ?? null);
+      regions.push(p.region ?? null);
+      regionCodes.push(p.regionCode ?? null);
+      ranks.push(calculateLocationRank(p));
+    }
+
+    await this.pool.query(
+      `INSERT INTO locations (
+         id, type, name, name_lower, alt_names_lower, searchable_text_ts,
+         lon, lat, elevation, prominence, population,
+         country, country_code, region, region_code, rank, import_id
+       )
+       SELECT
+         v.id,
+         v.type,
+         v.name,
+         unaccent(LOWER(v.name)),
+         COALESCE(
+           ARRAY(
+             SELECT unaccent(LOWER(elem))
+             FROM jsonb_array_elements_text(v.alt_names_json::jsonb) AS elem
+           ),
+           '{}'::text[]
+         ),
+         to_tsvector('simple', unaccent(v.searchable_text)),
+         v.lon,
+         v.lat,
+         v.elevation,
+         v.prominence,
+         v.population,
+         v.country,
+         v.country_code,
+         v.region,
+         v.region_code,
+         v.rank,
+         $16::uuid
+       FROM unnest(
+         $1::varchar[],
+         $2::varchar[],
+         $3::text[],
+         $4::text[],
+         $5::text[],
+         $6::float8[],
+         $7::float8[],
+         $8::float8[],
+         $9::float8[],
+         $10::int4[],
+         $11::text[],
+         $12::varchar[],
+         $13::text[],
+         $14::varchar[],
+         $15::float4[]
+       ) AS v(
+         id, type, name, alt_names_json, searchable_text,
+         lon, lat, elevation, prominence, population,
+         country, country_code, region, region_code, rank
+       )
+       ON CONFLICT (id)
+       DO UPDATE SET
+         type = EXCLUDED.type,
+         name = EXCLUDED.name,
+         name_lower = EXCLUDED.name_lower,
+         alt_names_lower = EXCLUDED.alt_names_lower,
+         searchable_text_ts = EXCLUDED.searchable_text_ts,
+         lon = EXCLUDED.lon,
+         lat = EXCLUDED.lat,
+         elevation = EXCLUDED.elevation,
+         prominence = EXCLUDED.prominence,
+         population = EXCLUDED.population,
+         country = EXCLUDED.country,
+         country_code = EXCLUDED.country_code,
+         region = EXCLUDED.region,
+         region_code = EXCLUDED.region_code,
+         rank = EXCLUDED.rank,
+         import_id = EXCLUDED.import_id`,
+      [
+        ids,
+        types,
+        names,
+        altNamesJson,
+        searchableTexts,
+        lons,
+        lats,
+        elevations,
+        prominences,
+        populations,
+        countries,
+        countryCodes,
+        regions,
+        regionCodes,
+        ranks,
+        importID,
+      ]
     );
   };
 
@@ -303,5 +565,31 @@ function rowToFeature(row: any): any {
     type: "Feature",
     properties: row.properties,
     geometry: row.geometry,
+  };
+}
+
+function rowToLocationFeature(row: any): LocationFeature {
+  const properties: LocationFeature["properties"] = {
+    id: row.id,
+    type: row.type,
+    name: row.name,
+  };
+  if (row.elevation !== null && row.elevation !== undefined) {
+    properties.elevation = Number(row.elevation);
+  }
+  if (row.country) {
+    properties.country = row.country;
+  }
+  if (row.region) {
+    properties.region = row.region;
+  }
+
+  return {
+    type: "Feature",
+    properties,
+    geometry: {
+      type: "Point",
+      coordinates: [Number(row.lon), Number(row.lat)],
+    },
   };
 }

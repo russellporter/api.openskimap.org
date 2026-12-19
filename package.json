@@ -26,6 +26,7 @@
   },
   "scripts": {
     "import-data": "./scripts/import-data.sh",
+    "import-locations": "./scripts/import-locations.sh",
     "drop-database": "./scripts/drop-database.sh",
     "build": "tsc -p .",
     "dev": "node --watch src/index.ts",

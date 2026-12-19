@@ -1,14 +1,18 @@
+import { randomUUID } from 'node:crypto'
 import request from 'supertest'
-import { beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import getRepository from '../../RepositoryFactory.ts'
+import type { Repository } from '../../Repository.ts'
 import { createApp } from '../../app.ts'
+import type { LocationFeature } from '../../types.ts'
 
 describe('GET /search', () => {
   let app: any
+  let repository: Repository
 
   beforeAll(async () => {
-    const repository = await getRepository()
+    repository = await getRepository()
     app = createApp(repository)
   })
 
@@ -322,6 +326,150 @@ describe('GET /search', () => {
       // Loipen should rank higher due to better name match, confirming that
       // name matching is still more important than run length
       expect(loipenIndex).toBeLessThan(classicIndex)
+    })
+  })
+
+  describe('Locations (peaks and settlements) and type filtering', () => {
+    const testImportId = randomUUID()
+    const testLocations: LocationFeature[] = [
+      {
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: [11.0955, 47.4917] },
+        properties: {
+          id: 'test_loc_town_garmisch',
+          type: 'town',
+          name: 'Garmisch-Partenkirchen',
+          population: 27482,
+          hasWikidata: true,
+          country: 'Germany',
+          countryCode: 'DE',
+          region: 'Bavaria',
+          regionCode: 'DE-BY',
+        },
+      },
+      {
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: [11.05, 47.45] },
+        properties: {
+          id: 'test_loc_peak_garmisch',
+          type: 'peak',
+          name: 'Garmischer Kopf',
+          elevation: 2400,
+          prominence: 300,
+          hasWikidata: true,
+          country: 'Germany',
+          countryCode: 'DE',
+          region: 'Bavaria',
+          regionCode: 'DE-BY',
+        },
+      },
+      {
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: [11.582, 48.1351] },
+        properties: {
+          id: 'test_loc_city_munich',
+          type: 'city',
+          name: 'München',
+          altNames: ['Munich'],
+          population: 1512491,
+          hasWikidata: true,
+          country: 'Germany',
+          countryCode: 'DE',
+          region: 'Bavaria',
+          regionCode: 'DE-BY',
+        },
+      },
+      {
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: [11.028, 47.475] },
+        properties: {
+          id: 'test_loc_village_grainau',
+          type: 'village',
+          name: 'Grainau',
+          population: 3500,
+          country: 'Germany',
+          countryCode: 'DE',
+          region: 'Bavaria',
+          regionCode: 'DE-BY',
+        },
+      },
+    ]
+
+    beforeAll(async () => {
+      await repository.upsertLocationsBatch(testLocations, testImportId)
+    })
+
+    afterAll(async () => {
+      await repository.removeLocationsExceptImport(randomUUID())
+    })
+
+    it('ranks skiArea > peak > town > locality-only lifts/runs for Garmisch', async () => {
+      const response = await request(app)
+        .get('/search?query=Garmisch')
+        .expect(200)
+
+      const items = response.body.map((f: any) => ({
+        type: f.properties.type,
+        name: f.properties.name,
+      }))
+
+      const skiAreaIdx = items.findIndex((i: any) => i.name === 'Garmisch Loipen')
+      const peakIdx = items.findIndex((i: any) => i.name === 'Garmischer Kopf')
+      const townIdx = items.findIndex((i: any) => i.name === 'Garmisch-Partenkirchen')
+      const localityLiftIdx = items.findIndex((i: any) => i.type === 'lift')
+
+      expect(skiAreaIdx).toBeGreaterThanOrEqual(0)
+      expect(peakIdx).toBeGreaterThan(skiAreaIdx)
+      expect(townIdx).toBeGreaterThan(peakIdx)
+      expect(localityLiftIdx).toBeGreaterThan(townIdx)
+    })
+
+    it('matches localized alternate names such as Munich -> München', async () => {
+      const response = await request(app)
+        .get('/search?query=Munich')
+        .expect(200)
+
+      expect(response.body.length).toBeGreaterThan(0)
+      expect(response.body[0].properties).toMatchObject({
+        id: 'test_loc_city_munich',
+        type: 'city',
+        name: 'München',
+        country: 'Germany',
+        region: 'Bavaria',
+      })
+    })
+
+    it('filters by individual types and place alias', async () => {
+      const peakOnly = await request(app)
+        .get('/search?query=Garmisch&types=peak')
+        .expect(200)
+      expect(peakOnly.body.map((f: any) => f.properties.type)).toEqual(['peak'])
+
+      const placeAlias = await request(app)
+        .get('/search?query=Garmisch&types=place')
+        .expect(200)
+      expect(placeAlias.body.map((f: any) => f.properties.type)).toEqual(['town'])
+
+      const cityOnly = await request(app)
+        .get('/search?query=Garmisch&types=city')
+        .expect(200)
+      expect(cityOnly.body).toEqual([])
+
+      const skiOnly = await request(app)
+        .get('/search?query=Garmisch&types=skiArea,lift,run')
+        .expect(200)
+      expect(skiOnly.body.every((f: any) => ['skiArea', 'lift', 'run'].includes(f.properties.type))).toBe(true)
+
+      const villageOnly = await request(app)
+        .get('/search?query=Grainau&types=village')
+        .expect(200)
+      expect(villageOnly.body.map((f: any) => f.properties.name)).toEqual(['Grainau'])
+    })
+
+    it('returns 400 for invalid types parameter', async () => {
+      await request(app)
+        .get('/search?query=Garmisch&types=invalidType')
+        .expect(400)
     })
   })
 })
