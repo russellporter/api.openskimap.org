@@ -491,62 +491,153 @@ export class Repository {
     );
   };
 
-  upsert = async (feature: Feature, importID: string): Promise<void> => {
-    const id = feature.properties.id;
-    const searchableText = getSearchableText(feature);
-    const rank = calculateRank(feature);
-    const bounds = computeBounds(feature.geometry);
+  upsertBatch = async (features: Feature[], importID: string): Promise<void> => {
+    if (features.length === 0) {
+      return;
+    }
 
-    await this.pool.query(
-      `INSERT INTO features (id, type, searchable_text, searchable_text_ts, geometry, properties, rank, import_id, min_lon, min_lat, max_lon, max_lat)
-       VALUES ($1, $2, unaccent($3), to_tsvector('simple', unaccent($3)), $4, $5, $6, $7, $8, $9, $10, $11)
-       ON CONFLICT (id)
-       DO UPDATE SET
-         type = EXCLUDED.type,
-         searchable_text = EXCLUDED.searchable_text,
-         searchable_text_ts = EXCLUDED.searchable_text_ts,
-         geometry = EXCLUDED.geometry,
-         properties = EXCLUDED.properties,
-         rank = EXCLUDED.rank,
-         import_id = EXCLUDED.import_id,
-         min_lon = EXCLUDED.min_lon,
-         min_lat = EXCLUDED.min_lat,
-         max_lon = EXCLUDED.max_lon,
-         max_lat = EXCLUDED.max_lat,
-         updated_at = NOW()`,
-      [
-        id,
-        feature.properties.type,
-        searchableText,
-        JSON.stringify(feature.geometry),
-        JSON.stringify(feature.properties),
-        rank,
-        importID,
-        bounds?.minLon ?? null,
-        bounds?.minLat ?? null,
-        bounds?.maxLon ?? null,
-        bounds?.maxLat ?? null
-      ]
-    );
+    // Deduplicate by feature ID using last-write-wins order so PostgreSQL
+    // ON CONFLICT (id) DO UPDATE never fails on duplicate keys within a batch.
+    const dedupedById = new Map<string, Feature>();
+    for (const feature of features) {
+      dedupedById.set(feature.properties.id, feature);
+    }
+    const dedupedFeatures = Array.from(dedupedById.values());
 
-    await this.pool.query(
-      'DELETE FROM feature_sources WHERE feature_id = $1',
-      [id]
-    );
-    const sources = (feature.properties as any).sources ?? [];
-    if (sources.length > 0) {
-      const placeholders = sources
-        .map((_: unknown, i: number) => `($1, $${i * 2 + 2}, $${i * 2 + 3})`)
-        .join(', ');
-      const params: unknown[] = [
-        id,
-        ...sources.flatMap((s: { type: string; id: unknown }) => [s.type, String(s.id)]),
-      ];
-      await this.pool.query(
-        `INSERT INTO feature_sources (feature_id, source_type, source_id) VALUES ${placeholders}
-         ON CONFLICT (feature_id, source_type, source_id) DO NOTHING`,
-        params
+    const ids: string[] = [];
+    const types: string[] = [];
+    const searchableTexts: string[] = [];
+    const geometries: (string | null)[] = [];
+    const propertiesJson: string[] = [];
+    const ranks: number[] = [];
+    const minLons: (number | null)[] = [];
+    const minLats: (number | null)[] = [];
+    const maxLons: (number | null)[] = [];
+    const maxLats: (number | null)[] = [];
+
+    const sourceFeatureIds: string[] = [];
+    const sourceTypes: string[] = [];
+    const sourceIds: string[] = [];
+
+    for (const feature of dedupedFeatures) {
+      const id = feature.properties.id;
+      const bounds = computeBounds(feature.geometry);
+
+      ids.push(id);
+      types.push(feature.properties.type);
+      searchableTexts.push(getSearchableText(feature));
+      geometries.push(
+        feature.geometry == null ? null : JSON.stringify(feature.geometry)
       );
+      propertiesJson.push(JSON.stringify(feature.properties));
+      ranks.push(calculateRank(feature));
+      minLons.push(bounds?.minLon ?? null);
+      minLats.push(bounds?.minLat ?? null);
+      maxLons.push(bounds?.maxLon ?? null);
+      maxLats.push(bounds?.maxLat ?? null);
+
+      const sources =
+        (feature.properties as { sources?: Array<{ type: string; id: unknown }> })
+          .sources ?? [];
+      for (const source of sources) {
+        sourceFeatureIds.push(id);
+        sourceTypes.push(source.type);
+        sourceIds.push(String(source.id));
+      }
+    }
+
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+
+      await client.query(
+        `INSERT INTO features (
+           id, type, searchable_text, searchable_text_ts, geometry, properties,
+           rank, import_id, min_lon, min_lat, max_lon, max_lat
+         )
+         SELECT
+           v.id,
+           v.type,
+           unaccent(v.searchable_text),
+           to_tsvector('simple', unaccent(v.searchable_text)),
+           v.geometry::jsonb,
+           v.properties::jsonb,
+           v.rank,
+           $11::uuid,
+           v.min_lon,
+           v.min_lat,
+           v.max_lon,
+           v.max_lat
+         FROM unnest(
+           $1::varchar[],
+           $2::varchar[],
+           $3::text[],
+           $4::text[],
+           $5::text[],
+           $6::numeric[],
+           $7::float8[],
+           $8::float8[],
+           $9::float8[],
+           $10::float8[]
+         ) AS v(
+           id, type, searchable_text, geometry, properties,
+           rank, min_lon, min_lat, max_lon, max_lat
+         )
+         ON CONFLICT (id)
+         DO UPDATE SET
+           type = EXCLUDED.type,
+           searchable_text = EXCLUDED.searchable_text,
+           searchable_text_ts = EXCLUDED.searchable_text_ts,
+           geometry = EXCLUDED.geometry,
+           properties = EXCLUDED.properties,
+           rank = EXCLUDED.rank,
+           import_id = EXCLUDED.import_id,
+           min_lon = EXCLUDED.min_lon,
+           min_lat = EXCLUDED.min_lat,
+           max_lon = EXCLUDED.max_lon,
+           max_lat = EXCLUDED.max_lat,
+           updated_at = NOW()`,
+        [
+          ids,
+          types,
+          searchableTexts,
+          geometries,
+          propertiesJson,
+          ranks,
+          minLons,
+          minLats,
+          maxLons,
+          maxLats,
+          importID,
+        ]
+      );
+
+      await client.query(
+        "DELETE FROM feature_sources WHERE feature_id = ANY($1::varchar[])",
+        [ids]
+      );
+
+      if (sourceFeatureIds.length > 0) {
+        await client.query(
+          `INSERT INTO feature_sources (feature_id, source_type, source_id)
+           SELECT v.feature_id, v.source_type, v.source_id
+           FROM unnest($1::varchar[], $2::varchar[], $3::text[])
+             AS v(feature_id, source_type, source_id)
+           ON CONFLICT (feature_id, source_type, source_id) DO NOTHING`,
+          [sourceFeatureIds, sourceTypes, sourceIds]
+        );
+      }
+
+      await client.query("COMMIT");
+    } catch (error) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // Preserve the original error if rollback fails.
+      }
+      throw error;
+    } finally {
+      client.release();
     }
   };
 }
