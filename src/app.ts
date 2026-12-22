@@ -13,6 +13,7 @@ const entityTypeToSourceType: Record<string, string> = {
 };
 
 const MAX_BBOX_AREA_SQ_KM = 1000
+const MAX_SEARCH_QUERY_LENGTH = 200
 
 // Canonical feature type values, as stored in the database.
 const featureTypes = ["run", "lift", "skiArea", "spot"] as const
@@ -111,9 +112,20 @@ export function createApp(repository: Repository) {
         return
       }
 
-      const results: SearchResultFeature[] = await repository.search(text, 10, types.value)
+      if (text.length > MAX_SEARCH_QUERY_LENGTH) {
+        res.status(400).json({
+          error: `Query exceeds maximum length of ${MAX_SEARCH_QUERY_LENGTH} characters`,
+        })
+        return
+      }
 
-      res.send(results)
+      try {
+        const results: SearchResultFeature[] = await repository.search(text, 10, types.value)
+        res.send(results)
+      } catch (error) {
+        console.error("Search query failed", error)
+        res.status(500).json({ error: "Search failed" })
+      }
     }
   )
 
