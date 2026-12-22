@@ -107,12 +107,13 @@ export class Repository {
     limit: number,
     types?: SearchType[]
   ): Promise<SearchResultFeature[]> => {
-    const searchLower = text.toLowerCase();
+    const tsquery = buildTsQuery(text);
+    if (!tsquery) {
+      return [];
+    }
 
-    // Prepare tsquery with prefix matching for all tokens
-    // "garmisch classic" → "garmisch:* & classic:*"
-    const tokens = searchLower.split(/\s+/).filter(t => t.length > 0);
-    const tsquery = tokens.map(t => `${t}:*`).join(' & ');
+    const searchLower = text.toLowerCase();
+    const searchLikePattern = escapeLikePattern(searchLower);
 
     // Skip ILIKE fallback for short queries (< 3 chars) since trigram indexes
     // need at least 3 characters to be effective
@@ -130,8 +131,8 @@ export class Repository {
     if (featureTypes.length > 0) {
       queries.push(
         useTrigramFallback
-          ? this.searchFeaturesWithFallback(searchLower, tsquery, featureTypes, limit)
-          : this.searchFeaturesTsvectorOnly(searchLower, tsquery, featureTypes, limit)
+          ? this.searchFeaturesWithFallback(searchLower, searchLikePattern, tsquery, featureTypes, limit)
+          : this.searchFeaturesTsvectorOnly(searchLower, searchLikePattern, tsquery, featureTypes, limit)
       );
     }
 
@@ -141,7 +142,7 @@ export class Repository {
 
     if (includeLocations) {
       queries.push(
-        this.searchLocations(searchLower, tsquery, locationTypes, limit)
+        this.searchLocations(searchLower, searchLikePattern, tsquery, locationTypes, limit)
       );
     }
 
@@ -153,6 +154,7 @@ export class Repository {
 
   private searchFeaturesTsvectorOnly = async (
     searchLower: string,
+    searchLikePattern: string,
     tsquery: string,
     featureTypes: SearchFeatureType[],
     limit: number
@@ -181,8 +183,8 @@ export class Repository {
              rank,
              CASE
                WHEN unaccent(LOWER(properties->>'name')) = unaccent($1) THEN 3
-               WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($1) || '%' THEN 2
-               WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($1) || '%' THEN 1
+               WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($5) || '%' ESCAPE '\\' THEN 2
+               WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($5) || '%' ESCAPE '\\' THEN 1
                ELSE 0
              END AS name_score
            FROM features
@@ -192,7 +194,7 @@ export class Repository {
        ) AS scored
        ORDER BY score DESC
        LIMIT $4`,
-      [searchLower, tsquery, featureTypes, limit]
+      [searchLower, tsquery, featureTypes, limit, searchLikePattern]
     );
 
     return result.rows.map(row => ({
@@ -203,6 +205,7 @@ export class Repository {
 
   private searchFeaturesWithFallback = async (
     searchLower: string,
+    searchLikePattern: string,
     tsquery: string,
     featureTypes: SearchFeatureType[],
     limit: number
@@ -218,8 +221,8 @@ export class Repository {
            rank,
            CASE
              WHEN unaccent(LOWER(properties->>'name')) = unaccent($1) THEN 3
-             WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($1) || '%' THEN 2
-             WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($1) || '%' THEN 1
+             WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($5) || '%' ESCAPE '\\' THEN 2
+             WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($5) || '%' ESCAPE '\\' THEN 1
              ELSE 0
            END AS name_score
          FROM features
@@ -258,13 +261,13 @@ export class Repository {
                END) * 10
              + (CASE
                  WHEN unaccent(LOWER(properties->>'name')) = unaccent($1) THEN 3
-                 WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($1) || '%' THEN 2
-                 WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($1) || '%' THEN 1
+                 WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($5) || '%' ESCAPE '\\' THEN 2
+                 WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($5) || '%' ESCAPE '\\' THEN 1
                  ELSE 0
                END)
              + rank AS score
          FROM features
-         WHERE searchable_text ILIKE '%' || unaccent($1) || '%'
+         WHERE searchable_text ILIKE '%' || unaccent($5) || '%' ESCAPE '\\'
            AND type = ANY($3)
            AND NOT EXISTS (SELECT 1 FROM primary_matched p WHERE p.id = features.id)
        ),
@@ -277,7 +280,7 @@ export class Repository {
        FROM combined_results
        ORDER BY score DESC
        LIMIT $4`,
-      [searchLower, tsquery, featureTypes, limit]
+      [searchLower, tsquery, featureTypes, limit, searchLikePattern]
     );
 
     return result.rows.map(row => ({
@@ -288,13 +291,14 @@ export class Repository {
 
   private searchLocations = async (
     searchLower: string,
+    searchLikePattern: string,
     tsquery: string,
     locationTypes: LocationType[],
     limit: number
   ): Promise<ScoredResult[]> => {
     const result = await this.pool.query(
       `WITH q AS (
-         SELECT unaccent($1) AS needle, to_tsquery('simple', unaccent($2)) AS tsq
+         SELECT unaccent($1) AS needle, unaccent($5) AS like_needle, to_tsquery('simple', unaccent($2)) AS tsq
        )
        SELECT
          l.id,
@@ -312,8 +316,8 @@ export class Repository {
                WHEN l.name_lower = q.needle
                  OR q.needle = ANY(l.alt_names_lower)
                  THEN 3
-               WHEN l.name_lower LIKE q.needle || '%'
-                 OR EXISTS (SELECT 1 FROM unnest(l.alt_names_lower) AS a WHERE a LIKE q.needle || '%')
+               WHEN l.name_lower LIKE q.like_needle || '%' ESCAPE '\\'
+                 OR EXISTS (SELECT 1 FROM unnest(l.alt_names_lower) AS a WHERE a LIKE q.like_needle || '%' ESCAPE '\\')
                  THEN 2
                ELSE 1
              END
@@ -325,7 +329,7 @@ export class Repository {
          AND l.type = ANY($3)
        ORDER BY score DESC
        LIMIT $4`,
-      [searchLower, tsquery, locationTypes, limit]
+      [searchLower, tsquery, locationTypes, limit, searchLikePattern]
     );
 
     return result.rows.map(row => ({
@@ -540,6 +544,24 @@ export class Repository {
       );
     }
   };
+}
+
+export function buildTsQuery(text: string): string | null {
+  const tokens = text
+    .normalize("NFC")
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(token => token.length > 0);
+
+  if (tokens.length === 0) {
+    return null;
+  }
+
+  return tokens.map(token => `${token}:*`).join(" & ");
+}
+
+export function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, "\\$&");
 }
 
 function getSearchableText(feature: Feature | SkiAreaSummaryFeature): string {

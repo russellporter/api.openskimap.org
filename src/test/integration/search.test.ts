@@ -235,6 +235,55 @@ describe('GET /search', () => {
     })
   })
 
+  describe('Special characters and input sanitization', () => {
+    it("handles apostrophes like Val d'Isère without tsquery errors", async () => {
+      const response = await request(app)
+        .get("/search?query=Val%20d%27Is%C3%A8re")
+        .expect(200)
+        .expect('Content-Type', /json/)
+
+      expect(response.body).toBeInstanceOf(Array)
+    })
+
+    it('handles unbalanced parentheses like test( without tsquery errors', async () => {
+      const response = await request(app)
+        .get('/search?query=test(')
+        .expect(200)
+        .expect('Content-Type', /json/)
+
+      expect(response.body).toBeInstanceOf(Array)
+    })
+
+    it('returns empty array for tsquery operator-only queries', async () => {
+      const response = await request(app)
+        .get('/search?query=' + encodeURIComponent('&|!:<>'))
+        .expect(200)
+        .expect('Content-Type', /json/)
+
+      expect(response.body).toEqual([])
+    })
+
+    it('returns empty array for wildcard-only and punctuation-only queries', async () => {
+      for (const query of ['%', '%%%', '___', '(((', "'"]) {
+        const response = await request(app)
+          .get('/search?query=' + encodeURIComponent(query))
+          .expect(200)
+          .expect('Content-Type', /json/)
+
+        expect(response.body).toEqual([])
+      }
+    })
+
+    it('does not treat % or _ as LIKE/ILIKE wildcards in fallback search', async () => {
+      const response = await request(app)
+        .get('/search?query=' + encodeURIComponent('a%b_c'))
+        .expect(200)
+        .expect('Content-Type', /json/)
+
+      expect(response.body).toEqual([])
+    })
+  })
+
   describe('Error handling', () => {
     it('returns 400 for missing query parameter', async () => {
       const response = await request(app)
@@ -251,6 +300,26 @@ describe('GET /search', () => {
         .expect(400)
 
       expect(response.body).toHaveProperty('error')
+    })
+
+    it('returns 400 for oversized query parameter', async () => {
+      const oversizedQuery = 'a'.repeat(201)
+      const response = await request(app)
+        .get(`/search?query=${oversizedQuery}`)
+        .expect(400)
+        .expect('Content-Type', /json/)
+
+      expect(response.body).toHaveProperty('error')
+    })
+
+    it('allows query parameter at maximum length', async () => {
+      const maxLengthQuery = 'a'.repeat(200)
+      const response = await request(app)
+        .get(`/search?query=${maxLengthQuery}`)
+        .expect(200)
+        .expect('Content-Type', /json/)
+
+      expect(response.body).toBeInstanceOf(Array)
     })
   })
 
