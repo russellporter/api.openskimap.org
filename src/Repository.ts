@@ -22,6 +22,33 @@ interface ScoredResult {
   feature: SearchResultFeature;
 }
 
+export function buildGetInBoundsQuery(
+  minLon: number,
+  minLat: number,
+  maxLon: number,
+  maxLat: number,
+  types?: string[]
+): { text: string; values: unknown[] } {
+  const values: unknown[] = [minLon, minLat, maxLon, maxLat];
+  let typeFilter = "";
+  if (types && types.length > 0) {
+    values.push(types);
+    typeFilter = ` AND type = ANY($${values.length})`;
+  }
+
+  return {
+    text: `SELECT id, type, geometry, properties
+       FROM features
+       WHERE geometry IS NOT NULL
+         AND box(point(min_lon, min_lat), point(max_lon, max_lat)) && box(point($1, $2), point($3, $4))
+         AND min_lon <= $3
+         AND max_lon >= $1
+         AND min_lat <= $4
+         AND max_lat >= $2${typeFilter}`,
+    values,
+  };
+}
+
 export class Repository {
   private pool: Pool;
 
@@ -81,23 +108,8 @@ export class Repository {
     maxLat: number,
     types?: string[]
   ): Promise<Feature[]> => {
-    const params: unknown[] = [minLon, minLat, maxLon, maxLat];
-    let typeFilter = "";
-    if (types && types.length > 0) {
-      params.push(types);
-      typeFilter = ` AND type = ANY($${params.length})`;
-    }
-
-    const result = await this.pool.query(
-      `SELECT id, type, geometry, properties
-       FROM features
-       WHERE geometry IS NOT NULL
-         AND min_lon <= $3
-         AND max_lon >= $1
-         AND min_lat <= $4
-         AND max_lat >= $2${typeFilter}`,
-      params
-    );
+    const query = buildGetInBoundsQuery(minLon, minLat, maxLon, maxLat, types);
+    const result = await this.pool.query(query.text, query.values);
 
     return result.rows.map(rowToFeature);
   };

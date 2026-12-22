@@ -97,8 +97,15 @@ export default async function getRepository(databaseName?: string): Promise<Repo
     ON features USING GIN(searchable_text_ts)
   `);
   await pool.query(`
-    CREATE INDEX IF NOT EXISTS idx_features_bbox
-    ON features (min_lon, max_lon, min_lat, max_lat)
+    CREATE INDEX IF NOT EXISTS idx_features_bbox_gist
+    ON features USING GIST (box(point(min_lon, min_lat), point(max_lon, max_lat)))
+    WHERE min_lon IS NOT NULL
+      AND min_lat IS NOT NULL
+      AND max_lon IS NOT NULL
+      AND max_lat IS NOT NULL
+  `);
+  await pool.query(`
+    DROP INDEX IF EXISTS idx_features_bbox
   `);
   await pool.query(`
     CREATE INDEX IF NOT EXISTS idx_features_properties_sources
