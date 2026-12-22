@@ -274,6 +274,41 @@ describe('GET /search', () => {
       }
     })
 
+    it('handles characters that unaccent expands to tsquery syntax', async () => {
+      for (const query of ['d’Isère', 'Garmisch ⑴', 'ŉ', 'ː', 'ʹ', "a\t'", 'a\\', 'a ＼', '½', 'test & (b | !c):* <-> d']) {
+        await request(app)
+          .get('/search?query=' + encodeURIComponent(query))
+          .expect(200)
+      }
+    })
+
+    it('finds locations by names containing punctuation or combining marks', async () => {
+      const importId = randomUUID()
+      const names = [
+        "Val d'Isère", 'Val d’Arly', 'St.Anton', 'Maiskogel/Kaprun', 'Lift 10-12', 'İkizdere', 'กิ่วลม', 'हिमालय', '志賀高原', 'Шерегеш',
+      ]
+      try {
+        await repository.upsertLocationsBatch(
+          names.map((name): LocationFeature => ({
+            type: 'Feature',
+            properties: { id: randomUUID(), type: 'village', name },
+            geometry: { type: 'Point', coordinates: [0, 0] },
+          })),
+          importId
+        )
+
+        for (const name of names) {
+          const response = await request(app)
+            .get('/search?types=village&query=' + encodeURIComponent(name))
+            .expect(200)
+
+          expect(response.body.map((f: any) => f.properties.name)).toEqual([name])
+        }
+      } finally {
+        await repository.removeLocationsExceptImport(randomUUID())
+      }
+    })
+
     it('does not treat % or _ as LIKE/ILIKE wildcards in fallback search', async () => {
       const response = await request(app)
         .get('/search?query=' + encodeURIComponent('a%b_c'))

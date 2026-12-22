@@ -22,6 +22,19 @@ interface ScoredResult {
   feature: SearchResultFeature;
 }
 
+/**
+ * Prefix-matches every word of the search text ($1): "garmisch classic" → 'garmisch':* & 'classic':*
+ *
+ * Words are quoted so tsquery operators in user input are treated as text, and so Postgres
+ * splits them ("St.Anton", "A/B", "10-12") the same way it did when indexing. This happens after
+ * unaccent, as that can itself produce quotes and operators (’ → ', ⑴ → (1)).
+ */
+const PREFIX_TSQUERY_SQL = `to_tsquery('simple',
+  '''' || replace(
+    nullif(btrim(regexp_replace(unaccent($1), '[\\s''\\\\]+', ' ', 'g')), ''),
+    ' ', ''':* & '''
+  ) || ''':*')`;
+
 export class Repository {
   private pool: Pool;
 
@@ -107,8 +120,8 @@ export class Repository {
     limit: number,
     types?: SearchType[]
   ): Promise<SearchResultFeature[]> => {
-    const tsquery = buildTsQuery(text);
-    if (!tsquery) {
+    // Punctuation-only queries can't match any indexed word
+    if (!/[\p{L}\p{N}]/u.test(text)) {
       return [];
     }
 
@@ -131,8 +144,8 @@ export class Repository {
     if (featureTypes.length > 0) {
       queries.push(
         useTrigramFallback
-          ? this.searchFeaturesWithFallback(searchLower, searchLikePattern, tsquery, featureTypes, limit)
-          : this.searchFeaturesTsvectorOnly(searchLower, searchLikePattern, tsquery, featureTypes, limit)
+          ? this.searchFeaturesWithFallback(searchLower, searchLikePattern, featureTypes, limit)
+          : this.searchFeaturesTsvectorOnly(searchLower, searchLikePattern, featureTypes, limit)
       );
     }
 
@@ -142,7 +155,7 @@ export class Repository {
 
     if (includeLocations) {
       queries.push(
-        this.searchLocations(searchLower, searchLikePattern, tsquery, locationTypes, limit)
+        this.searchLocations(searchLower, searchLikePattern, locationTypes, limit)
       );
     }
 
@@ -155,7 +168,6 @@ export class Repository {
   private searchFeaturesTsvectorOnly = async (
     searchLower: string,
     searchLikePattern: string,
-    tsquery: string,
     featureTypes: SearchFeatureType[],
     limit: number
   ): Promise<ScoredResult[]> => {
@@ -183,18 +195,18 @@ export class Repository {
              rank,
              CASE
                WHEN unaccent(LOWER(properties->>'name')) = unaccent($1) THEN 3
-               WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($5) || '%' ESCAPE '\\' THEN 2
-               WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($5) || '%' ESCAPE '\\' THEN 1
+               WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($4) || '%' ESCAPE '\\' THEN 2
+               WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($4) || '%' ESCAPE '\\' THEN 1
                ELSE 0
              END AS name_score
            FROM features
-           WHERE searchable_text_ts @@ to_tsquery('simple', unaccent($2))
-             AND type = ANY($3)
+           WHERE searchable_text_ts @@ ${PREFIX_TSQUERY_SQL}
+             AND type = ANY($2)
          ) AS matched
        ) AS scored
        ORDER BY score DESC
-       LIMIT $4`,
-      [searchLower, tsquery, featureTypes, limit, searchLikePattern]
+       LIMIT $3`,
+      [searchLower, featureTypes, limit, searchLikePattern]
     );
 
     return result.rows.map(row => ({
@@ -206,7 +218,6 @@ export class Repository {
   private searchFeaturesWithFallback = async (
     searchLower: string,
     searchLikePattern: string,
-    tsquery: string,
     featureTypes: SearchFeatureType[],
     limit: number
   ): Promise<ScoredResult[]> => {
@@ -221,13 +232,13 @@ export class Repository {
            rank,
            CASE
              WHEN unaccent(LOWER(properties->>'name')) = unaccent($1) THEN 3
-             WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($5) || '%' ESCAPE '\\' THEN 2
-             WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($5) || '%' ESCAPE '\\' THEN 1
+             WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($4) || '%' ESCAPE '\\' THEN 2
+             WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($4) || '%' ESCAPE '\\' THEN 1
              ELSE 0
            END AS name_score
          FROM features
-         WHERE searchable_text_ts @@ to_tsquery('simple', unaccent($2))
-           AND type = ANY($3)
+         WHERE searchable_text_ts @@ ${PREFIX_TSQUERY_SQL}
+           AND type = ANY($2)
        ),
        primary_results AS (
          SELECT
@@ -261,14 +272,14 @@ export class Repository {
                END) * 10
              + (CASE
                  WHEN unaccent(LOWER(properties->>'name')) = unaccent($1) THEN 3
-                 WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($5) || '%' ESCAPE '\\' THEN 2
-                 WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($5) || '%' ESCAPE '\\' THEN 1
+                 WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($4) || '%' ESCAPE '\\' THEN 2
+                 WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($4) || '%' ESCAPE '\\' THEN 1
                  ELSE 0
                END)
              + rank AS score
          FROM features
-         WHERE searchable_text ILIKE '%' || unaccent($5) || '%' ESCAPE '\\'
-           AND type = ANY($3)
+         WHERE searchable_text ILIKE '%' || unaccent($4) || '%' ESCAPE '\\'
+           AND type = ANY($2)
            AND NOT EXISTS (SELECT 1 FROM primary_matched p WHERE p.id = features.id)
        ),
        combined_results AS (
@@ -279,8 +290,8 @@ export class Repository {
        SELECT id, type, geometry, properties, score
        FROM combined_results
        ORDER BY score DESC
-       LIMIT $4`,
-      [searchLower, tsquery, featureTypes, limit, searchLikePattern]
+       LIMIT $3`,
+      [searchLower, featureTypes, limit, searchLikePattern]
     );
 
     return result.rows.map(row => ({
@@ -292,13 +303,12 @@ export class Repository {
   private searchLocations = async (
     searchLower: string,
     searchLikePattern: string,
-    tsquery: string,
     locationTypes: LocationType[],
     limit: number
   ): Promise<ScoredResult[]> => {
     const result = await this.pool.query(
       `WITH q AS (
-         SELECT unaccent($1) AS needle, unaccent($5) AS like_needle, to_tsquery('simple', unaccent($2)) AS tsq
+         SELECT unaccent($1) AS needle, unaccent($4) AS like_needle, ${PREFIX_TSQUERY_SQL} AS tsq
        )
        SELECT
          l.id,
@@ -326,10 +336,10 @@ export class Repository {
          ) AS score
        FROM locations l, q
        WHERE l.searchable_text_ts @@ q.tsq
-         AND l.type = ANY($3)
+         AND l.type = ANY($2)
        ORDER BY score DESC
-       LIMIT $4`,
-      [searchLower, tsquery, locationTypes, limit, searchLikePattern]
+       LIMIT $3`,
+      [searchLower, locationTypes, limit, searchLikePattern]
     );
 
     return result.rows.map(row => ({
@@ -544,20 +554,6 @@ export class Repository {
       );
     }
   };
-}
-
-export function buildTsQuery(text: string): string | null {
-  const tokens = text
-    .normalize("NFC")
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}]+/u)
-    .filter(token => token.length > 0);
-
-  if (tokens.length === 0) {
-    return null;
-  }
-
-  return tokens.map(token => `${token}:*`).join(" & ");
 }
 
 export function escapeLikePattern(value: string): string {
