@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import request from 'supertest'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import getRepository from '../../RepositoryFactory.ts'
 import type { Repository } from '../../Repository.ts'
@@ -593,6 +593,126 @@ describe('GET /search', () => {
       await request(app)
         .get('/search?query=Garmisch&types=invalidType')
         .expect(400)
+    })
+  })
+
+  describe('Two-phase trigram fallback gating', () => {
+    const getQueryCalls = (
+      spy: ReturnType<typeof vi.spyOn>
+    ): Array<{ sql: string; params: unknown[] }> =>
+      spy.mock.calls.map((args: unknown[]) => ({
+        sql: String(args[0]),
+        params: (args[1] as unknown[]) ?? [],
+      }))
+
+    it('skips trigram fallback when primary feature matches fill limit', async () => {
+      const pool = (repository as any).pool
+      const querySpy = vi.spyOn(pool, 'query')
+
+      try {
+        const results = await repository.search('Garmisch-Partenkirchen', 10)
+        expect(results).toHaveLength(10)
+
+        const calls = getQueryCalls(querySpy)
+        const featureQueries = calls.filter(c => c.sql.includes('FROM features'))
+        expect(featureQueries).toHaveLength(1)
+        expect(featureQueries[0].sql).toContain('searchable_text_ts')
+        expect(featureQueries[0].sql).not.toContain('ILIKE')
+      } finally {
+        querySpy.mockRestore()
+      }
+    })
+
+    it('skips trigram fallback when primary features plus locations fill limit', async () => {
+      const importId = randomUUID()
+      const eckLocation: LocationFeature = {
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: [11.12, 47.48] },
+        properties: {
+          id: 'test_loc_peak_eckstein',
+          type: 'peak',
+          name: 'Eckstein',
+          elevation: 2100,
+          country: 'Germany',
+          countryCode: 'DE',
+          region: 'Bavaria',
+          regionCode: 'DE-BY',
+        },
+      }
+
+      await repository.upsertLocationsBatch([eckLocation], importId)
+      const pool = (repository as any).pool
+      const querySpy = vi.spyOn(pool, 'query')
+
+      try {
+        // 1 primary feature ("Skigebiet Eckbauer") + 1 location ("Eckstein") = 2 === limit
+        const results = await repository.search('eck', 2)
+        expect(results.map((f: any) => f.properties.name)).toEqual([
+          'Skigebiet Eckbauer',
+          'Eckstein',
+        ])
+
+        const calls = getQueryCalls(querySpy)
+        const featureQueries = calls.filter(c => c.sql.includes('FROM features'))
+        expect(featureQueries).toHaveLength(1)
+        expect(featureQueries[0].sql).not.toContain('ILIKE')
+      } finally {
+        querySpy.mockRestore()
+        await repository.removeLocationsExceptImport(randomUUID())
+      }
+    })
+
+    it('runs targeted trigram fallback with remainingLimit and excludeIds for sparse queries', async () => {
+      const pool = (repository as any).pool
+      const querySpy = vi.spyOn(pool, 'query')
+
+      try {
+        const results = await repository.search('eck', 10, ['skiArea', 'lift', 'run'])
+        const names = results.map((f: any) => f.properties.name)
+        const ids = results.map((f: any) => f.properties.id)
+
+        expect(names).toEqual([
+          'Skigebiet Eckbauer',
+          'Graseckbahn',
+          'Kreuzeckbahn',
+        ])
+        expect(new Set(ids).size).toBe(ids.length)
+
+        const calls = getQueryCalls(querySpy)
+        const featureQueries = calls.filter(c => c.sql.includes('FROM features'))
+        expect(featureQueries).toHaveLength(2)
+
+        const [primaryCall, fallbackCall] = featureQueries
+        expect(primaryCall.sql).toContain('searchable_text_ts')
+        expect(primaryCall.sql).not.toContain('ILIKE')
+
+        expect(fallbackCall.sql).toContain('ILIKE')
+        expect(fallbackCall.sql).toContain('id != ALL(')
+        // Primary matched 1 row ("Skigebiet Eckbauer"), so fallback excludes its ID and uses remainingLimit = 9
+        expect(fallbackCall.params[2]).toEqual([ids[0]])
+        expect(fallbackCall.params[3]).toBe(9)
+      } finally {
+        querySpy.mockRestore()
+      }
+    })
+
+    it('handles trigram fallback when there are zero primary matches (empty excludeIds)', async () => {
+      const pool = (repository as any).pool
+      const querySpy = vi.spyOn(pool, 'query')
+
+      try {
+        const results = await repository.search('zeck', 10, ['skiArea', 'lift', 'run'])
+        expect(results.map((f: any) => f.properties.name)).toEqual(['Kreuzeckbahn'])
+
+        const calls = getQueryCalls(querySpy)
+        const featureQueries = calls.filter(c => c.sql.includes('FROM features'))
+        expect(featureQueries).toHaveLength(2)
+        expect(featureQueries[1].sql).toContain('ILIKE')
+        expect(featureQueries[1].params[2]).toEqual([])
+        expect(featureQueries[1].params[3]).toBe(10)
+      } finally {
+        querySpy.mockRestore()
+      }
     })
   })
 })

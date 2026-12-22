@@ -18,6 +18,7 @@ const FEATURE_TYPE_SET = new Set<string>(ALL_SEARCH_FEATURE_TYPES);
 const LOCATION_TYPE_SET = new Set<string>(ALL_LOCATION_TYPES);
 
 interface ScoredResult {
+  id: string;
   score: number;
   feature: SearchResultFeature;
 }
@@ -34,6 +35,33 @@ const PREFIX_TSQUERY_SQL = `to_tsquery('simple',
     nullif(btrim(regexp_replace(unaccent($1), '[\\s''\\\\]+', ' ', 'g')), ''),
     ' ', ''':* & '''
   ) || ''':*')`;
+
+export function buildGetInBoundsQuery(
+  minLon: number,
+  minLat: number,
+  maxLon: number,
+  maxLat: number,
+  types?: string[]
+): { text: string; values: unknown[] } {
+  const values: unknown[] = [minLon, minLat, maxLon, maxLat];
+  let typeFilter = "";
+  if (types && types.length > 0) {
+    values.push(types);
+    typeFilter = ` AND type = ANY($${values.length})`;
+  }
+
+  return {
+    text: `SELECT id, type, geometry, properties
+       FROM features
+       WHERE geometry IS NOT NULL
+         AND box(point(min_lon, min_lat), point(max_lon, max_lat)) && box(point($1, $2), point($3, $4))
+         AND min_lon <= $3
+         AND max_lon >= $1
+         AND min_lat <= $4
+         AND max_lat >= $2${typeFilter}`,
+    values,
+  };
+}
 
 export class Repository {
   private pool: Pool;
@@ -94,23 +122,8 @@ export class Repository {
     maxLat: number,
     types?: string[]
   ): Promise<Feature[]> => {
-    const params: unknown[] = [minLon, minLat, maxLon, maxLat];
-    let typeFilter = "";
-    if (types && types.length > 0) {
-      params.push(types);
-      typeFilter = ` AND type = ANY($${params.length})`;
-    }
-
-    const result = await this.pool.query(
-      `SELECT id, type, geometry, properties
-       FROM features
-       WHERE geometry IS NOT NULL
-         AND min_lon <= $3
-         AND max_lon >= $1
-         AND min_lat <= $4
-         AND max_lat >= $2${typeFilter}`,
-      params
-    );
+    const query = buildGetInBoundsQuery(minLon, minLat, maxLon, maxLat, types);
+    const result = await this.pool.query(query.text, query.values);
 
     return result.rows.map(rowToFeature);
   };
@@ -139,28 +152,35 @@ export class Repository {
       ? (types.filter(t => LOCATION_TYPE_SET.has(t)) as LocationType[])
       : ALL_LOCATION_TYPES;
 
-    const queries: Promise<ScoredResult[]>[] = [];
-
-    if (featureTypes.length > 0) {
-      queries.push(
-        useTrigramFallback
-          ? this.searchFeaturesWithFallback(searchLower, searchLikePattern, featureTypes, limit)
-          : this.searchFeaturesTsvectorOnly(searchLower, searchLikePattern, featureTypes, limit)
-      );
-    }
-
     const includeLocations =
       locationTypes.length > 0 &&
       (searchLower.length >= 2 || featureTypes.length === 0);
 
-    if (includeLocations) {
-      queries.push(
-        this.searchLocations(searchLower, searchLikePattern, locationTypes, limit)
+    const [primaryFeatures, locationResults] = await Promise.all([
+      featureTypes.length > 0
+        ? this.searchFeaturesTsvectorOnly(searchLower, searchLikePattern, featureTypes, limit)
+        : Promise.resolve<ScoredResult[]>([]),
+      includeLocations
+        ? this.searchLocations(searchLower, searchLikePattern, locationTypes, limit)
+        : Promise.resolve<ScoredResult[]>([]),
+    ]);
+
+    const combinedCount = primaryFeatures.length + locationResults.length;
+    let fallbackFeatures: ScoredResult[] = [];
+
+    if (useTrigramFallback && featureTypes.length > 0 && combinedCount < limit) {
+      const remainingLimit = limit - combinedCount;
+      const excludeIds = primaryFeatures.map(item => item.id);
+      fallbackFeatures = await this.searchFeaturesTrigramFallback(
+        searchLower,
+        searchLikePattern,
+        featureTypes,
+        excludeIds,
+        remainingLimit
       );
     }
 
-    const groups = await Promise.all(queries);
-    const merged = groups.flat();
+    const merged = [...primaryFeatures, ...locationResults, ...fallbackFeatures];
     merged.sort((a, b) => b.score - a.score);
     return merged.slice(0, limit).map(item => item.feature);
   };
@@ -172,129 +192,120 @@ export class Repository {
     limit: number
   ): Promise<ScoredResult[]> => {
     const result = await this.pool.query(
-      `SELECT id, type, geometry, properties, score FROM (
+      `WITH q AS MATERIALIZED (
          SELECT
-           id,
-           type,
-           geometry,
-           properties,
+           unaccent($1) AS needle,
+           unaccent($4) AS like_needle,
+           ${PREFIX_TSQUERY_SQL} AS tsq
+       ),
+       matched AS MATERIALIZED (
+         SELECT
+           f.id,
+           f.type,
+           f.rank,
+           unaccent(LOWER(f.properties->>'name')) AS norm_name
+         FROM features f
+         WHERE f.searchable_text_ts @@ (SELECT tsq FROM q)
+           AND f.type = ANY($2)
+       ),
+       scored AS (
+         SELECT
+           m.id,
            CASE
-             WHEN type = 'skiArea' AND name_score > 0 THEN 500 + name_score * 10 + rank
-             WHEN type IN ('lift', 'run') AND name_score > 0 THEN 400 + name_score * 10 + (CASE WHEN type = 'lift' THEN 1 ELSE 0 END) + rank
-             WHEN type = 'skiArea' THEN 120 + rank
-             WHEN type = 'lift' THEN 110 + rank
-             WHEN type = 'run' THEN 100 + rank
+             WHEN m.type = 'skiArea' AND ns.name_score > 0 THEN 500 + ns.name_score * 10 + m.rank
+             WHEN m.type IN ('lift', 'run') AND ns.name_score > 0 THEN 400 + ns.name_score * 10 + (CASE WHEN m.type = 'lift' THEN 1 ELSE 0 END) + m.rank
+             WHEN m.type = 'skiArea' THEN 120 + m.rank
+             WHEN m.type = 'lift' THEN 110 + m.rank
+             WHEN m.type = 'run' THEN 100 + m.rank
              ELSE 0
            END AS score
-         FROM (
+         FROM matched m
+         CROSS JOIN q
+         CROSS JOIN LATERAL (
            SELECT
-             id,
-             type,
-             geometry,
-             properties,
-             rank,
              CASE
-               WHEN unaccent(LOWER(properties->>'name')) = unaccent($1) THEN 3
-               WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($4) || '%' ESCAPE '\\' THEN 2
-               WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($4) || '%' ESCAPE '\\' THEN 1
+               WHEN m.norm_name = q.needle THEN 3
+               WHEN m.norm_name LIKE q.like_needle || '%' ESCAPE '\\' THEN 2
+               WHEN m.norm_name LIKE '%' || q.like_needle || '%' ESCAPE '\\' THEN 1
                ELSE 0
              END AS name_score
-           FROM features
-           WHERE searchable_text_ts @@ ${PREFIX_TSQUERY_SQL}
-             AND type = ANY($2)
-         ) AS matched
-       ) AS scored
-       ORDER BY score DESC
-       LIMIT $3`,
+         ) AS ns
+       ),
+       top_ids AS (
+         SELECT id, score
+         FROM scored
+         ORDER BY score DESC
+         LIMIT $3
+       )
+       SELECT f.id, f.type, f.geometry, f.properties, t.score
+       FROM top_ids t
+       JOIN features f ON f.id = t.id
+       ORDER BY t.score DESC`,
       [searchLower, featureTypes, limit, searchLikePattern]
     );
 
     return result.rows.map(row => ({
+      id: row.id,
       score: Number(row.score),
       feature: rowToFeature(row),
     }));
   };
 
-  private searchFeaturesWithFallback = async (
+  private searchFeaturesTrigramFallback = async (
     searchLower: string,
     searchLikePattern: string,
     featureTypes: SearchFeatureType[],
+    excludeIds: string[],
     limit: number
   ): Promise<ScoredResult[]> => {
     const result = await this.pool.query(
-      `WITH primary_matched AS (
-         -- Primary: tsvector prefix search (word boundaries)
-         SELECT
-           id,
-           type,
-           geometry,
-           properties,
-           rank,
-           CASE
-             WHEN unaccent(LOWER(properties->>'name')) = unaccent($1) THEN 3
-             WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($4) || '%' ESCAPE '\\' THEN 2
-             WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($4) || '%' ESCAPE '\\' THEN 1
-             ELSE 0
-           END AS name_score
-         FROM features
-         WHERE searchable_text_ts @@ ${PREFIX_TSQUERY_SQL}
-           AND type = ANY($2)
+      `WITH q AS MATERIALIZED (
+         SELECT unaccent($1) AS needle, unaccent($5) AS like_needle
        ),
-       primary_results AS (
+       matched AS MATERIALIZED (
          SELECT
-           id,
-           type,
-           geometry,
-           properties,
-           CASE
-             WHEN type = 'skiArea' AND name_score > 0 THEN 500 + name_score * 10 + rank
-             WHEN type IN ('lift', 'run') AND name_score > 0 THEN 400 + name_score * 10 + (CASE WHEN type = 'lift' THEN 1 ELSE 0 END) + rank
-             WHEN type = 'skiArea' THEN 120 + rank
-             WHEN type = 'lift' THEN 110 + rank
-             WHEN type = 'run' THEN 100 + rank
-             ELSE 0
-           END AS score
-         FROM primary_matched
+           f.id,
+           f.type,
+           f.rank,
+           unaccent(LOWER(f.properties->>'name')) AS norm_name
+         FROM features f
+         WHERE f.searchable_text ILIKE '%' || (SELECT like_needle FROM q) || '%' ESCAPE '\\'
+           AND f.type = ANY($2)
+           AND f.id != ALL($3::varchar[])
        ),
-       fallback_results AS (
-         -- Fallback: ILIKE search (substring matching anywhere)
+       top_ids AS (
          SELECT
-           id,
-           type,
-           geometry,
-           properties,
-           50
+           m.id,
+           (
+             50
              + (CASE
-                 WHEN type = 'skiArea' THEN 3
-                 WHEN type = 'lift' THEN 2
-                 WHEN type = 'run' THEN 1
+                 WHEN m.type = 'skiArea' THEN 3
+                 WHEN m.type = 'lift' THEN 2
+                 WHEN m.type = 'run' THEN 1
                  ELSE 0
                END) * 10
              + (CASE
-                 WHEN unaccent(LOWER(properties->>'name')) = unaccent($1) THEN 3
-                 WHEN unaccent(LOWER(properties->>'name')) LIKE unaccent($4) || '%' ESCAPE '\\' THEN 2
-                 WHEN unaccent(LOWER(properties->>'name')) LIKE '%' || unaccent($4) || '%' ESCAPE '\\' THEN 1
+                 WHEN m.norm_name = q.needle THEN 3
+                 WHEN m.norm_name LIKE q.like_needle || '%' ESCAPE '\\' THEN 2
+                 WHEN m.norm_name LIKE '%' || q.like_needle || '%' ESCAPE '\\' THEN 1
                  ELSE 0
                END)
-             + rank AS score
-         FROM features
-         WHERE searchable_text ILIKE '%' || unaccent($4) || '%' ESCAPE '\\'
-           AND type = ANY($2)
-           AND NOT EXISTS (SELECT 1 FROM primary_matched p WHERE p.id = features.id)
-       ),
-       combined_results AS (
-         SELECT * FROM primary_results
-         UNION ALL
-         SELECT * FROM fallback_results
+             + m.rank
+           ) AS score
+         FROM matched m
+         CROSS JOIN q
+         ORDER BY score DESC
+         LIMIT $4
        )
-       SELECT id, type, geometry, properties, score
-       FROM combined_results
-       ORDER BY score DESC
-       LIMIT $3`,
-      [searchLower, featureTypes, limit, searchLikePattern]
+       SELECT f.id, f.type, f.geometry, f.properties, t.score
+       FROM top_ids t
+       JOIN features f ON f.id = t.id
+       ORDER BY t.score DESC`,
+      [searchLower, featureTypes, excludeIds, limit, searchLikePattern]
     );
 
     return result.rows.map(row => ({
+      id: row.id,
       score: Number(row.score),
       feature: rowToFeature(row),
     }));
@@ -343,6 +354,7 @@ export class Repository {
     );
 
     return result.rows.map(row => ({
+      id: row.id,
       score: Number(row.score),
       feature: rowToLocationFeature(row),
     }));
