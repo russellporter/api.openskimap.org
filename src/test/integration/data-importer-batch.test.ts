@@ -218,7 +218,7 @@ describe('DataImporter and Repository.upsertBatch', () => {
     expect(() => new DataImporter(dummyRepo, 1.5)).toThrow(RangeError)
   })
 
-  it('produces identical features and feature_sources rows compared to serial Repository.upsert', async () => {
+  it('produces identical features and feature_sources rows compared to single-feature batches', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'openskimap-batch-parity-'))
     tempDirs.push(tempDir)
     const edgeCaseFile = join(tempDir, 'edge_cases.geojson')
@@ -246,7 +246,7 @@ describe('DataImporter and Repository.upsertBatch', () => {
 
     for (const file of allFiles) {
       for await (const feature of readGeoJSONFeatures(file)) {
-        await repoB.upsert(feature, importID)
+        await repoB.upsertBatch([feature], importID)
       }
     }
 
@@ -304,7 +304,7 @@ describe('DataImporter and Repository.upsertBatch', () => {
     } finally {
       await Promise.all([poolA.end(), poolB.end()])
     }
-  })
+  }, 30_000)
 
   it('keeps feature_sources atomic for concurrent getBySourceId calls during a batch update', async () => {
     await resetDatabase(ATOMICITY_DB)

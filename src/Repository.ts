@@ -631,10 +631,6 @@ export class Repository {
       client.release();
     }
   };
-
-  upsert = async (feature: Feature, importID: string): Promise<void> => {
-    await this.upsertBatch([feature], importID);
-  };
 }
 
 function getSearchableText(feature: Feature | SkiAreaSummaryFeature): string {
