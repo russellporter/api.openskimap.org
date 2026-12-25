@@ -203,7 +203,7 @@ export class Repository {
            f.id,
            f.type,
            f.rank,
-           unaccent(LOWER(f.properties->>'name')) AS norm_name
+           f.name_lower AS norm_name
          FROM features f
          WHERE f.searchable_text_ts @@ (SELECT tsq FROM q)
            AND f.type = ANY($2)
@@ -267,7 +267,7 @@ export class Repository {
            f.id,
            f.type,
            f.rank,
-           unaccent(LOWER(f.properties->>'name')) AS norm_name
+           f.name_lower AS norm_name
          FROM features f
          WHERE f.searchable_text ILIKE '%' || (SELECT like_needle FROM q) || '%' ESCAPE '\\'
            AND f.type = ANY($2)
@@ -524,6 +524,7 @@ export class Repository {
     const ids: string[] = [];
     const types: string[] = [];
     const searchableTexts: string[] = [];
+    const names: (string | null)[] = [];
     const geometries: (string | null)[] = [];
     const propertiesJson: string[] = [];
     const ranks: number[] = [];
@@ -539,10 +540,15 @@ export class Repository {
     for (const feature of dedupedFeatures) {
       const id = feature.properties.id;
       const bounds = computeBounds(feature.geometry);
+      const name =
+        "name" in feature.properties && typeof feature.properties.name === "string"
+          ? feature.properties.name
+          : null;
 
       ids.push(id);
       types.push(feature.properties.type);
       searchableTexts.push(getSearchableText(feature));
+      names.push(name);
       geometries.push(
         feature.geometry == null ? null : JSON.stringify(feature.geometry)
       );
@@ -569,7 +575,7 @@ export class Repository {
 
       await client.query(
         `INSERT INTO features (
-           id, type, searchable_text, searchable_text_ts, geometry, properties,
+           id, type, searchable_text, searchable_text_ts, name_lower, geometry, properties,
            rank, import_id, min_lon, min_lat, max_lon, max_lat
          )
          SELECT
@@ -577,10 +583,11 @@ export class Repository {
            v.type,
            unaccent(v.searchable_text),
            to_tsvector('simple', unaccent(v.searchable_text)),
+           unaccent(LOWER(v.name)),
            v.geometry::jsonb,
            v.properties::jsonb,
            v.rank,
-           $11::uuid,
+           $12::uuid,
            v.min_lon,
            v.min_lat,
            v.max_lon,
@@ -591,13 +598,14 @@ export class Repository {
            $3::text[],
            $4::text[],
            $5::text[],
-           $6::numeric[],
-           $7::float8[],
+           $6::text[],
+           $7::numeric[],
            $8::float8[],
            $9::float8[],
-           $10::float8[]
+           $10::float8[],
+           $11::float8[]
          ) AS v(
-           id, type, searchable_text, geometry, properties,
+           id, type, searchable_text, name, geometry, properties,
            rank, min_lon, min_lat, max_lon, max_lat
          )
          ON CONFLICT (id)
@@ -605,6 +613,7 @@ export class Repository {
            type = EXCLUDED.type,
            searchable_text = EXCLUDED.searchable_text,
            searchable_text_ts = EXCLUDED.searchable_text_ts,
+           name_lower = EXCLUDED.name_lower,
            geometry = EXCLUDED.geometry,
            properties = EXCLUDED.properties,
            rank = EXCLUDED.rank,
@@ -618,6 +627,7 @@ export class Repository {
           ids,
           types,
           searchableTexts,
+          names,
           geometries,
           propertiesJson,
           ranks,
