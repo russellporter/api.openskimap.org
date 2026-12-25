@@ -2,6 +2,7 @@ import { Pool } from 'pg'
 import { describe, expect, it } from 'vitest'
 
 import * as Config from '../../Config.ts'
+import { MIGRATION_IDS } from '../../migrations.ts'
 import getRepository from '../../RepositoryFactory.ts'
 import { resetDatabase } from '../helpers/database.ts'
 
@@ -41,6 +42,10 @@ describe('bounding box backfill migration', () => {
           }),
           JSON.stringify({ type: 'run', id: 'backfill-test' }),
         ]
+      )
+      await setupPool.query(
+        'DELETE FROM schema_migrations WHERE id = $1',
+        [MIGRATION_IDS.BACKFILL_FEATURES_BOUNDS]
       )
     } finally {
       await setupPool.end()
