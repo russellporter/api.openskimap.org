@@ -2,6 +2,7 @@ import { Pool } from 'pg'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import * as Config from '../../Config.ts'
+import { MIGRATION_IDS } from '../../migrations.ts'
 import { buildGetInBoundsQuery, type Repository } from '../../Repository.ts'
 import getRepository from '../../RepositoryFactory.ts'
 import { resetDatabase } from '../helpers/database.ts'
@@ -104,11 +105,15 @@ describe('bounding box GiST index', () => {
   })
 
   it('creates idx_features_bbox_gist using GiST and drops legacy idx_features_bbox on startup', async () => {
-    // Simulate a legacy database that still has the old B-tree index.
+    // Simulate a legacy database that still has the old B-tree index and has not run the GiST index migration.
     await pool.query(`
       CREATE INDEX IF NOT EXISTS idx_features_bbox
       ON features (min_lon, max_lon, min_lat, max_lat)
     `)
+    await pool.query(
+      'DELETE FROM schema_migrations WHERE id = $1',
+      [MIGRATION_IDS.FEATURES_BBOX_GIST_INDEX]
+    )
 
     // Re-running startup initialization should drop the legacy B-tree index and keep the GiST index.
     await getRepository(DATABASE_NAME)
