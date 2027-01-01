@@ -715,4 +715,145 @@ describe('GET /search', () => {
       }
     })
   })
+
+  describe('Precomputed name_lower column', () => {
+    const getQueryCalls = (
+      spy: ReturnType<typeof vi.spyOn>
+    ): Array<{ sql: string; params: unknown[] }> =>
+      spy.mock.calls.map((args: unknown[]) => ({
+        sql: String(args[0]),
+        params: (args[1] as unknown[]) ?? [],
+      }))
+
+    it('reads f.name_lower and avoids properties->>\'name\' in both tsvector and trigram search queries', async () => {
+      const pool = (repository as any).pool
+      const querySpy = vi.spyOn(pool, 'query')
+
+      try {
+        const results = await repository.search('eck', 10, ['skiArea', 'lift', 'run'])
+        expect(results.map((f: any) => f.properties.name)).toEqual([
+          'Skigebiet Eckbauer',
+          'Graseckbahn',
+          'Kreuzeckbahn',
+        ])
+
+        const calls = getQueryCalls(querySpy)
+        const featureQueries = calls.filter(c => c.sql.includes('FROM features'))
+        expect(featureQueries).toHaveLength(2)
+
+        for (const call of featureQueries) {
+          expect(call.sql).toContain('f.name_lower AS norm_name')
+          expect(call.sql).not.toContain("properties->>'name'")
+        }
+      } finally {
+        querySpy.mockRestore()
+      }
+    })
+
+    it('populates and updates name_lower for accented, empty, renamed, and null-name features', async () => {
+      const pool = (repository as any).pool
+      const importId = randomUUID()
+      const testIds = [
+        'test_name_lower_accented',
+        'test_name_lower_empty',
+        'test_name_lower_unnamed',
+      ]
+
+      const makeRun = (id: string, name: string | null, locality: string): any => ({
+        type: 'Feature',
+        geometry: {
+          type: 'LineString',
+          coordinates: [
+            [11.0, 47.0],
+            [11.01, 47.01],
+          ],
+        },
+        properties: {
+          id,
+          type: 'run',
+          name,
+          uses: ['downhill'],
+          places: [
+            {
+              iso3166_1Alpha2: 'DE',
+              localized: {
+                en: {
+                  country: 'Germany',
+                  region: 'Bavaria',
+                  locality,
+                },
+              },
+            },
+          ],
+          skiAreas: [],
+          sources: [],
+        },
+      })
+
+      try {
+        await repository.upsertBatch(
+          [
+            makeRun('test_name_lower_accented', 'Ötztal Gläcier', 'Zyxqwertville'),
+            makeRun('test_name_lower_empty', '', 'Zyxqwertville'),
+            makeRun('test_name_lower_unnamed', null, 'Zyxqwertville'),
+          ],
+          importId
+        )
+
+        const initial = await pool.query(
+          `SELECT id, name_lower
+           FROM features
+           WHERE id = ANY($1::varchar[])
+           ORDER BY id`,
+          [testIds]
+        )
+        expect(initial.rows).toEqual([
+          { id: 'test_name_lower_accented', name_lower: 'otztal glacier' },
+          { id: 'test_name_lower_empty', name_lower: '' },
+          { id: 'test_name_lower_unnamed', name_lower: null },
+        ])
+
+        // Unnamed feature matches via locality with name_score = 0, ranked below a named match.
+        const searchBeforeRename = await repository.search('otztal', 10, ['run'])
+        expect(searchBeforeRename.map((f: any) => f.properties.id)).toContain('test_name_lower_accented')
+
+        // Trigram fallback finds accented name by mid-word substring.
+        const trigramBeforeRename = await repository.search('glaci', 10, ['run'])
+        expect(trigramBeforeRename.map((f: any) => f.properties.id)).toContain('test_name_lower_accented')
+
+        // Unnamed feature is still searchable via locality without errors.
+        const localitySearch = await repository.search('Zyxqwertville', 10, ['run'])
+        expect(localitySearch.map((f: any) => f.properties.id)).toContain('test_name_lower_unnamed')
+
+        // Re-upsert: rename accented feature, clear empty feature to null, name the unnamed feature.
+        await repository.upsertBatch(
+          [
+            makeRun('test_name_lower_accented', 'Chamonix Vallée', 'Zyxqwertville'),
+            makeRun('test_name_lower_empty', null, 'Zyxqwertville'),
+            makeRun('test_name_lower_unnamed', 'Zyxqwertville Direct', 'Zyxqwertville'),
+          ],
+          importId
+        )
+
+        const updated = await pool.query(
+          `SELECT id, name_lower
+           FROM features
+           WHERE id = ANY($1::varchar[])
+           ORDER BY id`,
+          [testIds]
+        )
+        expect(updated.rows).toEqual([
+          { id: 'test_name_lower_accented', name_lower: 'chamonix vallee' },
+          { id: 'test_name_lower_empty', name_lower: null },
+          { id: 'test_name_lower_unnamed', name_lower: 'zyxqwertville direct' },
+        ])
+
+        // Named feature ("Zyxqwertville Direct") should now outrank the locality-only features.
+        const localitySearchAfter = await repository.search('Zyxqwertville', 10, ['run'])
+        expect(localitySearchAfter[0].properties.id).toBe('test_name_lower_unnamed')
+      } finally {
+        await pool.query('DELETE FROM features WHERE id = ANY($1::varchar[])', [testIds])
+      }
+    })
+  })
 })

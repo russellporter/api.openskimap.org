@@ -26,6 +26,7 @@ export default async function getRepository(databaseName?: string): Promise<Repo
       type VARCHAR(20) NOT NULL CHECK (type IN ('skiArea', 'lift', 'run', 'spot')),
       searchable_text TEXT NOT NULL,
       searchable_text_ts tsvector,
+      name_lower TEXT,
       -- Geometry is optional for non-geographic records.
       geometry JSONB,
       properties JSONB NOT NULL,
@@ -55,6 +56,12 @@ export default async function getRepository(databaseName?: string): Promise<Repo
     ADD COLUMN IF NOT EXISTS searchable_text_ts tsvector
   `);
 
+  // Add name_lower column if it doesn't exist (migration)
+  await pool.query(`
+    ALTER TABLE features
+    ADD COLUMN IF NOT EXISTS name_lower TEXT
+  `);
+
   // Add rank column if it doesn't exist (migration)
   await pool.query(`
     ALTER TABLE features
@@ -75,6 +82,14 @@ export default async function getRepository(databaseName?: string): Promise<Repo
     UPDATE features
     SET searchable_text_ts = to_tsvector('simple', searchable_text)
     WHERE searchable_text_ts IS NULL
+  `);
+
+  // Populate name_lower for existing rows (migration)
+  await pool.query(`
+    UPDATE features
+    SET name_lower = unaccent(LOWER(properties->>'name'))
+    WHERE name_lower IS NULL
+      AND properties->>'name' IS NOT NULL
   `);
 
   // Create indexes if not exist
